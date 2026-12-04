@@ -34,9 +34,17 @@ jobs:
 
       - name: Download FFmpeg with NVENC (BtbN GPL build)
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $url = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-win64-gpl-9.0.zip'
-          Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'cinemania-plus-release' }
+          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest' -Headers $headers
+          Write-Host 'Files available in the BtbN release:'
+          $release.assets | ForEach-Object { Write-Host "  $($_.name)" }
+          $asset = $release.assets | Where-Object { $_.name -match '^ffmpeg-n9\.\d+-latest-win64-gpl-9\.\d+\.zip$' } | Select-Object -First 1
+          if (-not $asset) { throw 'No ffmpeg 9.x win64-gpl build found in the BtbN release (see the list above)' }
+          Write-Host "Downloading $($asset.name)"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile ffmpeg.zip -MaximumRetryCount 4 -RetryIntervalSec 15
           Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg-extract
           $exe = Get-ChildItem ffmpeg-extract -Recurse -Filter ffmpeg.exe | Select-Object -First 1
           $license = Get-ChildItem ffmpeg-extract -Recurse -Filter LICENSE.txt | Select-Object -First 1
