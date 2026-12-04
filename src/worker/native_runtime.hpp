@@ -121,6 +121,12 @@ struct EncoderResult
     std::string stderr_tail;
 };
 
+enum class EncoderProgress
+{
+    media,
+    media_or_file_reads
+};
+
 class EncoderProcess
 {
 public:
@@ -137,7 +143,10 @@ public:
     [[nodiscard]] NativeError close();
     HANDLE process_handle() const;
     [[nodiscard]] EncoderResult
-    finish(StopState& stop, Deadline deadline, const std::function<NativeError()>& progress = {});
+    finish(StopState& stop,
+           Deadline deadline,
+           const std::function<NativeError()>& progress = {},
+           EncoderProgress mode = EncoderProgress::media);
 
 private:
     struct Impl;

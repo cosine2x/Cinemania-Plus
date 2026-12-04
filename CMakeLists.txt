@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Cinemania VERSION 1.1.0 LANGUAGES CXX)
+project(Cinemania VERSION 1.2.0 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT MSVC)
     message(FATAL_ERROR "Cinemania requires Windows and the MSVC toolchain.")
@@ -22,6 +22,20 @@ if(CINEMANIA_BUILD_WORKER)
     target_compile_definitions(CinemaniaWorker PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_link_libraries(CinemaniaWorker PRIVATE ole32)
     set_property(TARGET CinemaniaWorker PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
+    option(CINEMANIA_BUILD_WORKER_TESTS "Build native encoder worker tests" OFF)
+    if(CINEMANIA_BUILD_WORKER_TESTS)
+        enable_testing()
+        add_executable(CinemaniaWorkerProgressTest
+            tests/encoder_progress.cpp
+            src/worker/native_runtime.cpp)
+        target_compile_features(CinemaniaWorkerProgressTest PRIVATE cxx_std_20)
+        target_compile_options(CinemaniaWorkerProgressTest PRIVATE /W4 /WX /permissive- /EHsc)
+        target_compile_definitions(CinemaniaWorkerProgressTest PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+        target_link_libraries(CinemaniaWorkerProgressTest PRIVATE ole32)
+        add_test(NAME EncoderProgress COMMAND CinemaniaWorkerProgressTest)
+        set_tests_properties(EncoderProgress PROPERTIES TIMEOUT 20)
+    endif()
 else()
     if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
         message(FATAL_ERROR "Cinemania requires an x86 (Win32) build.")

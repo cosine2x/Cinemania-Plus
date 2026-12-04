@@ -54,7 +54,7 @@ def build_zip(output, entries):
             archive.writestr(info, entries[name])
 
 
-def update_feed(feed_path, repo, version, digest):
+def update_feed(feed_path, repo, version, digest, changelog=None):
     if feed_path.exists():
         feed = json.loads(feed_path.read_text(encoding="utf-8"))
     else:
@@ -69,7 +69,7 @@ def update_feed(feed_path, repo, version, digest):
         "dependencies": [{"id": "TmForever", "version": GAME_VERSION}],
         "download_link": f"https://github.com/{repo}/releases/download/v{version}/Cinemania-Plus-{version}.zip",
         "hash_sha256": digest,
-        "changelog": f"Cinemania Plus {version}: adds NVIDIA GPU (NVENC) encoding with automatic CPU fallback.",
+        "changelog": changelog or f"Cinemania Plus {version}.",
     }
     if version in product["versions"]:
         raise ValueError(f"version {version} is already in the feed")
@@ -80,6 +80,7 @@ def update_feed(feed_path, repo, version, digest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--changelog", help="Short changelog for the TMLoader feed")
     parser.add_argument("--repo", required=True, help="GitHub owner/name, e.g. cosine2x/Cinemania-Plus")
     parser.add_argument("--dll", type=Path, required=True)
     parser.add_argument("--worker", type=Path, required=True)
@@ -93,6 +94,10 @@ def main():
             raise ValueError("version must look like 1.1.0")
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repo):
             raise ValueError("repo must look like owner/name")
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        match = re.search(r"project\(Cinemania VERSION (\d+\.\d+\.\d+) LANGUAGES CXX\)", cmake)
+        if not match or args.version != match[1]:
+            raise ValueError("release version does not match CMakeLists.txt")
         entries = {
             "Cinemania.dll": read_checked(args.dll, 0x14C, 1000),          # 32-bit: the game is 32-bit
             "bin/CinemaniaWorker.exe": read_checked(args.worker, 0x8664, 1000),
@@ -106,7 +111,7 @@ def main():
         archive = args.output_dir / f"Cinemania-Plus-{args.version}.zip"
         build_zip(archive, entries)
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        update_feed(args.feed, args.repo, args.version, digest)
+        update_feed(args.feed, args.repo, args.version, digest, args.changelog)
         print(f"{archive}\nSHA-256: {digest}")
     except (OSError, ValueError, KeyError, json.JSONDecodeError, FileExistsError) as error:
         print(f"Packaging failed: {error}", file=sys.stderr)

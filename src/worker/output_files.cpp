@@ -1,6 +1,7 @@
 #include "output_files.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cwctype>
 #include <limits>
 
@@ -110,6 +111,7 @@ DWORD OutputFiles::prepare(const std::string& destination_utf8, const std::wstri
         return ERROR_INVALID_NAME;
     }
     directory_ = destination_.substr(0, slash + 1);
+    log_path_ = directory_ + L"progress_log.txt";
     if (!scratch.empty())
     {
         if (!is_absolute_path(scratch))
@@ -180,17 +182,59 @@ DWORD OutputFiles::make_temporary(std::wstring& path)
     return ERROR_SUCCESS;
 }
 
-DWORD OutputFiles::publish(const std::wstring& candidate)
+std::wstring OutputFiles::part_path(std::size_t part, bool video_only) const
 {
-    if (!MoveFileExW(candidate.c_str(), destination_.c_str(), MOVEFILE_WRITE_THROUGH))
+    if (part == 1 && !video_only)
+    {
+        return destination_;
+    }
+    const std::wstring number = std::to_wstring(part);
+    return destination_.substr(0, destination_.size() - 4) + L".part" +
+           std::wstring(number.size() < 3 ? 3 - number.size() : 0, L'0') + number +
+           (video_only ? L".video-only.mp4" : L".mp4");
+}
+
+DWORD OutputFiles::publish(const std::wstring& candidate, const std::wstring& target)
+{
+    if (!MoveFileExW(candidate.c_str(), target.c_str(), MOVEFILE_WRITE_THROUGH))
     {
         return GetLastError();
     }
     return ERROR_SUCCESS;
 }
 
-const std::wstring& OutputFiles::destination() const
+void OutputFiles::log(std::string_view message) const noexcept
 {
-    return destination_;
+    if (log_path_.empty())
+    {
+        return;
+    }
+    const HANDLE file = CreateFileW(log_path_.c_str(), FILE_APPEND_DATA,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        return;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (GetFileInformationByHandle(file, &info) &&
+        !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))
+    {
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        char line[3072]{};
+        const int length = std::snprintf(line, sizeof(line),
+            "%04u-%02u-%02u %02u:%02u:%02u %.*s\r\n",
+            static_cast<unsigned>(now.wYear), static_cast<unsigned>(now.wMonth),
+            static_cast<unsigned>(now.wDay), static_cast<unsigned>(now.wHour),
+            static_cast<unsigned>(now.wMinute), static_cast<unsigned>(now.wSecond),
+            static_cast<int>((std::min)(message.size(), std::size_t{2500})), message.data());
+        if (length > 0 && static_cast<std::size_t>(length) < sizeof(line))
+        {
+            DWORD written = 0;
+            static_cast<void>(WriteFile(file, line, static_cast<DWORD>(length), &written, nullptr));
+        }
+    }
+    CloseHandle(file);
 }
 } // namespace cinemania::worker
