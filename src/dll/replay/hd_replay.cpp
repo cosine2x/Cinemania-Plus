@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -39,6 +41,11 @@ constexpr std::size_t kRaceInputContinuationRva = 0x7d967;
 constexpr std::size_t kStockPrologueBytes = 6;
 constexpr std::size_t kGhostRecorderSize = 0x198;
 constexpr auto kTailTimeout = std::chrono::seconds(6);
+constexpr std::uint32_t kMaxOutroDurationMs = 30000;
+constexpr wchar_t kSettingsTemplate[] =
+    L"# Cinemania Plus settings. Changes apply the next time you press Record HD Replay.\r\n"
+    L"# hd_outro_ms: how long to keep recording the car after the finish (0 to 30000).\r\n"
+    L"hd_outro_ms=3000\r\n";
 constexpr std::size_t kValidationHookCount = kHookCount - hd_replay_menu::kHookCount;
 
 constexpr std::size_t kSelectValidateRva = 0xc6a40;
@@ -100,6 +107,7 @@ struct Recording
     SampleLayout layout{};
     std::uint32_t expected_finish_ms = kUnsetTime;
     std::uint32_t verified_finish_ms = kUnsetTime;
+    std::uint32_t outro_ms = kOutroDurationMs;
     DWORD thread = 0;
     void* replay = nullptr;
     void** replay_fiber = nullptr;
@@ -128,9 +136,124 @@ void discard_pending_recording() noexcept
     }
 }
 
-std::uint32_t outro_sample_count(std::uint32_t finish) noexcept
+// Reads hd_outro_ms from %LOCALAPPDATA%\Cinemania\settings.ini and creates the file with
+// defaults when it is missing. Any problem falls back to the original 3 seconds
+std::uint32_t configured_outro_ms() noexcept
 {
-    const auto end_ms = static_cast<std::uint64_t>(finish) + kOutroDurationMs;
+    try
+    {
+        wchar_t base[MAX_PATH]{};
+        const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+        if (length == 0 || length >= MAX_PATH)
+        {
+            return kOutroDurationMs;
+        }
+        const std::wstring directory = std::wstring(base, length) + L"\\Cinemania";
+        const std::wstring path = directory + L"\\settings.ini";
+        CreateDirectoryW(directory.c_str(), nullptr);
+
+        HANDLE file = CreateFileW(path.c_str(),
+                                  GENERIC_READ,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                  nullptr,
+                                  OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_NORMAL,
+                                  nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+        {
+            if (GetLastError() == ERROR_FILE_NOT_FOUND)
+            {
+                HANDLE created = CreateFileW(path.c_str(),
+                                             GENERIC_WRITE,
+                                             0,
+                                             nullptr,
+                                             CREATE_NEW,
+                                             FILE_ATTRIBUTE_NORMAL,
+                                             nullptr);
+                if (created != INVALID_HANDLE_VALUE)
+                {
+                    // Plain ASCII text so any editor can open it.
+                    std::string text;
+                    for (const wchar_t* c = kSettingsTemplate; *c != L'\0'; ++c)
+                    {
+                        text.push_back(static_cast<char>(*c));
+                    }
+                    DWORD written = 0;
+                    WriteFile(created, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+                    CloseHandle(created);
+                }
+            }
+            return kOutroDurationMs;
+        }
+
+        char buffer[4096];
+        DWORD read = 0;
+        const BOOL ok = ReadFile(file, buffer, sizeof(buffer) - 1, &read, nullptr);
+        CloseHandle(file);
+        if (!ok)
+        {
+            return kOutroDurationMs;
+        }
+        const std::string text(buffer, read);
+
+        constexpr std::string_view key = "hd_outro_ms";
+        std::size_t line_start = 0;
+        while (line_start < text.size())
+        {
+            std::size_t line_end = text.find_first_of("\r\n", line_start);
+            if (line_end == std::string::npos)
+            {
+                line_end = text.size();
+            }
+            std::string_view line(text.data() + line_start, line_end - line_start);
+            while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+            {
+                line.remove_prefix(1);
+            }
+            if (line.starts_with(key))
+            {
+                line.remove_prefix(key.size());
+                while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+                {
+                    line.remove_prefix(1);
+                }
+                if (line.empty() || line.front() != '=')
+                {
+                    line_start = line_end + 1;
+                    continue;
+                }
+                line.remove_prefix(1);
+                while (!line.empty() && (line.front() == ' ' || line.front() == '\t'))
+                {
+                    line.remove_prefix(1);
+                }
+                std::uint64_t value = 0;
+                std::size_t digits = 0;
+                while (digits < line.size() && line[digits] >= '0' && line[digits] <= '9' &&
+                       digits < 9)
+                {
+                    value = value * 10 + static_cast<std::uint64_t>(line[digits] - '0');
+                    ++digits;
+                }
+                if (digits == 0)
+                {
+                    return kOutroDurationMs;
+                }
+                return static_cast<std::uint32_t>(
+                    value > kMaxOutroDurationMs ? kMaxOutroDurationMs : value);
+            }
+            line_start = line_end + 1;
+        }
+    }
+    catch (...)
+    {
+    }
+    return kOutroDurationMs;
+}
+
+std::uint32_t outro_sample_count(std::uint32_t finish, std::uint32_t outro_ms) noexcept
+{
+    const auto end_ms = static_cast<std::uint64_t>(finish) + outro_ms;
     const auto count = (end_ms + kSamplePeriodMs - 1) / kSamplePeriodMs + 1;
     // The native recorder caps the packed vehicle state buffer.
     constexpr unsigned int min_state_bytes = 35;
@@ -166,8 +289,10 @@ std::uint32_t phase(void* fiber)
         return L"Select a single replay saved on a local drive.";
     }
 
+    task.outro_ms = configured_outro_ms();
     task.expected_finish_ms = field<std::uint32_t>(source_ghost, kGhostFinishMsOffset);
-    if (task.expected_finish_ms != kUnsetTime && outro_sample_count(task.expected_finish_ms) == 0)
+    if (task.expected_finish_ms != kUnsetTime &&
+        outro_sample_count(task.expected_finish_ms, task.outro_ms) == 0)
     {
         return L"This replay is too long for the game's HD ghost recorder.";
     }
@@ -315,14 +440,18 @@ bool __cdecl defer_cleanup(void* race, void** fiber) noexcept
             return false;
         }
         task->verified_finish_ms = finish;
-        task->source.target_samples = outro_sample_count(finish);
+        task->source.target_samples = outro_sample_count(finish, task->outro_ms);
         if (task->source.target_samples == 0)
         {
             task->error = L"This replay is too long for the game's HD ghost recorder.";
             stop_recording(*task);
             return false;
         }
-        task->tail_deadline = std::chrono::steady_clock::now() + kTailTimeout;
+        // Keep the original 2x margin: a longer outro gets proportionally more time.
+        const auto extra_outro_ms =
+            task->outro_ms > kOutroDurationMs ? task->outro_ms - kOutroDurationMs : 0u;
+        task->tail_deadline = std::chrono::steady_clock::now() + kTailTimeout +
+                              std::chrono::milliseconds(2ull * extra_outro_ms);
     }
     if (field<std::uint32_t>(task->ghost, kSampleCountOffset) < task->source.target_samples &&
         std::chrono::steady_clock::now() < task->tail_deadline)
