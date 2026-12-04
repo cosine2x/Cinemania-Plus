@@ -31,13 +31,23 @@ Cinemania Plus is a MediaTracker video export mod for TrackMania United Forever,
 
 4. Export a video normally through MediaTracker.
 
-## Record an HD replay
+## HD Replays
 
 **Record HD Replay** captures the car's movement every 10 ms. The denser samples make the car move more smoothly in rendered footage, especially at high frame rates or in slow motion. The recording includes the full three-second braking outro.
 
 1. Select a replay in the replay editor.
 2. Select **Record HD Replay**. Cinemania replays the inputs at a high sample rate and saves `<original_name>_HD.Replay.Gbx` beside the source. If that HD copy already exists, Cinemania replaces it.
 3. Select the new `_HD` replay and choose **Shoot video** to render it or edit it in the MediaTracker and render from there.
+
+### HD Replay Outro Length (Cutting Edge build, v1.2.1-ce-007)
+
+By default, **Record HD Replay** keeps recording for 3 seconds after the finish. To change that, open `%LOCALAPPDATA%\Cinemania\settings.ini` in a text editor software (such as Notepad), and set the following:
+
+`hd_outro_ms=5000`
+
+If you are missing the settings.ini file in that directory, you haven't recorded a HD Replay. Cinemania Plus automatically creates this file the first you press **Record HD Replay**.
+
+The value is in milliseconds, from 0 to 30000. A missing or invalid value falls back to the default 3000 (3 seconds).
 
 ## GPU encoding
 
