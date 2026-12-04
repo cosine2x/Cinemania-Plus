@@ -4,13 +4,18 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version, for example 1.2.0 (must match CMakeLists.txt)'
+        description: 'Version, for example 1.2.1 (cutting edge test builds: 1.2.1-ce-xxx); x are numbers. Always check the latest Cutting Edge version number and increment! The numbers must match CMakeLists.txt'
         required: true
-        default: '1.2.0'
+        default: '1.2.1-ce-007'
+      prerelease:
+        description: 'Test build: mark as pre-release and do NOT add it to the TMLoader feed (untick for a real release)'
+        required: true
+        type: boolean
+        default: true
       changelog:
         description: 'Short changelog for the TMLoader feed'
         required: true
-        default: 'Large exports split into playable MP4 parts, with recovery files and an export progress log.'
+        default: 'Adds a configurable HD replay outro length (settings.ini).'
 
 permissions:
   contents: write
@@ -58,12 +63,15 @@ jobs:
           VERSION: ${{ inputs.version }}
           REPO: ${{ github.repository }}
           CHANGELOG: ${{ inputs.changelog }}
+          PRERELEASE: ${{ inputs.prerelease }}
         run: |
+          $extra = @()
+          if ($env:PRERELEASE -eq 'true') { $extra += '--no-feed' }
           python ./scripts/plus_release.py --version $env:VERSION --repo $env:REPO `
             --changelog $env:CHANGELOG `
             --dll build/x86/Cinemania.dll --worker build/x64/CinemaniaWorker.exe `
             --ffmpeg ffmpeg.exe --ffmpeg-license ffmpeg-LICENSE.txt `
-            --output-dir out --feed modloader/index.json
+            --output-dir out --feed modloader/index.json @extra
           if ($LASTEXITCODE -ne 0) { throw 'packaging failed' }
           $hash = (Get-FileHash ffmpeg.exe -Algorithm SHA256).Hash.ToLower()
           $banner = (& ./ffmpeg.exe -hide_banner -version 2>&1 | Out-String)
@@ -75,12 +83,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
           CHANGELOG: ${{ inputs.changelog }}
+          PRERELEASE: ${{ inputs.prerelease }}
         run: |
+          $flags = @()
           $notes = "$env:CHANGELOG`n`nBased on Cinemania by mediocre-q. Bundled FFmpeg is the unmodified GPL build from https://github.com/BtbN/FFmpeg-Builds; exact version and hash are in BUILD-INFO.txt."
-          gh release create "v$env:VERSION" --title "Cinemania Plus $env:VERSION" --notes $notes "out/Cinemania-Plus-$env:VERSION.zip" out/BUILD-INFO.txt
+          if ($env:PRERELEASE -eq 'true') {
+            $flags += '--prerelease'
+            $notes = "TEST BUILD: not in the TMLoader feed, so it is not offered as an update. Install it by hand only if you want to help test.`n`n$notes"
+          }
+          gh release create "v$env:VERSION" --title "Cinemania Plus $env:VERSION" --notes $notes @flags "out/Cinemania-Plus-$env:VERSION.zip" out/BUILD-INFO.txt
           if ($LASTEXITCODE -ne 0) { throw 'release creation failed' }
 
       - name: Commit the updated TMLoader feed
+        if: ${{ !inputs.prerelease }}
         shell: pwsh
         env:
           VERSION: ${{ inputs.version }}
