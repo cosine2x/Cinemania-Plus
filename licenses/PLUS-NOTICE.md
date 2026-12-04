@@ -7,7 +7,9 @@ license; see `LICENSE`. The original copyright and credit belong to its author.
 
 Changes in Cinemania Plus: the encoder worker (`src/worker/worker_session.cpp`)
 can encode with NVIDIA NVENC (`h264_nvenc`) and falls back to the original x264
-CPU encoder when NVENC is unavailable. Source:
+CPU encoder when NVENC is unavailable. It also splits large exports into
+playable MP4 parts, preserves completed parts on failure, and logs export
+progress. Source:
 https://github.com/cosine2x/Cinemania-Plus
 
 ## Bundled FFmpeg

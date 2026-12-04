@@ -898,7 +898,8 @@ HANDLE EncoderProcess::process_handle() const
 
 EncoderResult EncoderProcess::finish(StopState& stop,
                                      Deadline deadline,
-                                     const std::function<NativeError()>& progress_callback)
+                                     const std::function<NativeError()>& progress_callback,
+                                     EncoderProgress mode)
 {
     EncoderResult result;
     close_stdin();
@@ -911,11 +912,18 @@ EncoderResult EncoderProcess::finish(StopState& stop,
     const auto started = std::chrono::steady_clock::now();
     const auto idle_limit = deadline > started ? deadline - started : Deadline::duration::zero();
     auto last_reported = started;
+    const bool watch_reads = mode == EncoderProgress::media_or_file_reads;
+    IO_COUNTERS io{};
+    std::optional<ULONGLONG> read_baseline;
+    if (watch_reads && GetProcessIoCounters(impl_->process.get(), &io))
+    {
+        read_baseline = io.ReadTransferCount;
+    }
     DWORD waited = WAIT_TIMEOUT;
     for (;;)
     {
         const auto poll_deadline =
-            progress_callback
+            progress_callback || watch_reads
                 ? (std::min)(deadline, std::chrono::steady_clock::now() + std::chrono::seconds(1))
                 : deadline;
         waited = WaitForMultipleObjects(2, waits, FALSE, wait_milliseconds(poll_deadline));
@@ -924,7 +932,22 @@ EncoderResult EncoderProcess::finish(StopState& stop,
             break;
         }
         const auto timestamp = std::chrono::nanoseconds(impl_->progress_timestamp_ns.load());
-        const Deadline progress(std::chrono::duration_cast<Deadline::duration>(timestamp));
+        Deadline progress(std::chrono::duration_cast<Deadline::duration>(timestamp));
+        if (watch_reads && GetProcessIoCounters(impl_->process.get(), &io))
+        {
+            constexpr ULONGLONG kProgressReadBytes = 64 * 1024;
+            // FFmpeg's faststart pass rereads the output without increasing frame or media time.
+            if (read_baseline && io.ReadTransferCount >= *read_baseline &&
+                io.ReadTransferCount - *read_baseline >= kProgressReadBytes)
+            {
+                progress = std::chrono::steady_clock::now();
+                read_baseline = io.ReadTransferCount;
+            }
+            else if (!read_baseline)
+            {
+                read_baseline = io.ReadTransferCount;
+            }
+        }
         if (progress_callback && progress > last_reported)
         {
             last_reported = progress;

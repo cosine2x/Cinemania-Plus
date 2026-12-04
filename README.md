@@ -49,6 +49,26 @@ environment variable `CINEMANIA_ENCODER` before starting TMLoader:
 - `gpu` always uses NVENC and shows an error instead of falling back.
 - not set (default) tries the GPU first.
 
+## Large exports and progress log
+
+The worker starts a fresh, independently playable MP4 around 4 GB by
+default (target: 3840 MiB, including an audio-size estimate). Size is
+checked during encoding, so the exact size of each part can vary.
+The first part keeps the chosen filename, e.g. `Race.mp4`; further parts
+are `Race.part002.mp4`, `Race.part003.mp4`, and so on.
+
+When audio is enabled, the game records it after video. Completed video
+parts are kept as `Race.part001.video-only.mp4`, etc., until the matching
+MP4 with audio is published. If you cancel or the export fails, completed
+MP4s and any remaining video-only recovery parts are left alone. The active,
+unfinished part may still be lost. Files from an earlier export are never
+overwritten; choose a fresh filename when retrying.
+
+`progress_log.txt` is appended in the export folder with timestamps,
+encoder choice, progress, completed parts and the final result. Set
+`CINEMANIA_SPLIT_MIB` before launching TMLoader to change the approximate
+part size, or set it to `0` for one MP4.
+
 ## Credits and license
 
 - Cinemania: mediocre-q, https://github.com/mediocre-q/Cinemania

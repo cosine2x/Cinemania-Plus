@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cwchar>
 #include <limits>
 #include <span>
 #include <string>
@@ -18,6 +19,8 @@ namespace cinemania::worker
 namespace
 {
 constexpr std::uint32_t kMaxVideoFilterThreads = 4;
+constexpr std::uint64_t kMiB = 1024 * 1024;
+constexpr std::uint64_t kDefaultSplitMiB = 3840;
 constexpr wchar_t kAudioBitrate[] = L"512k";
 constexpr wchar_t kVideoFilter[] =
     L"vflip,scale=in_range=full:out_range=limited:out_color_matrix=bt709,format=yuv420p,"
@@ -31,6 +34,63 @@ Deadline deadline()
 NativeError failure(DWORD code, const char* message)
 {
     return {code, message};
+}
+
+const char* stage_name(protocol::Stage stage)
+{
+    switch (stage)
+    {
+        case protocol::Stage::protocol: return "protocol";
+        case protocol::Stage::preflight: return "preflight";
+        case protocol::Stage::video: return "video";
+        case protocol::Stage::audio: return "audio";
+        case protocol::Stage::mux: return "mux";
+        case protocol::Stage::publish: return "publish";
+        case protocol::Stage::control: return "control";
+    }
+    return "unknown";
+}
+
+std::uint64_t split_bytes()
+{
+    wchar_t value[24]{};
+    const DWORD count = GetEnvironmentVariableW(L"CINEMANIA_SPLIT_MIB", value,
+                                                static_cast<DWORD>(std::size(value)));
+    if (count != 0 && count < std::size(value) && value[0] >= L'0' && value[0] <= L'9')
+    {
+        wchar_t* end = nullptr;
+        const auto mib = std::wcstoull(value, &end, 10);
+        if (end == value + count && mib <= 1024 * 1024)
+        {
+            return mib * kMiB;
+        }
+    }
+    return kDefaultSplitMiB * kMiB;
+}
+
+std::uint64_t size_of(const std::wstring& path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA file{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &file))
+    {
+        return 0;
+    }
+    return (static_cast<std::uint64_t>(file.nFileSizeHigh) << 32) | file.nFileSizeLow;
+}
+
+std::uint64_t sample_at(std::uint64_t frame,
+                        const SessionFormat& format,
+                        std::uint32_t rate,
+                        std::uint64_t limit)
+{
+    const std::uint64_t scale = static_cast<std::uint64_t>(rate) * format.fps_denominator;
+    const std::uint64_t whole = frame / format.fps_numerator;
+    const std::uint64_t tail = (frame % format.fps_numerator) * scale / format.fps_numerator;
+    if (whole > limit / scale)
+    {
+        return limit;
+    }
+    return (std::min)(limit, whole * scale + tail);
 }
 
 enum class EncoderMode
@@ -224,7 +284,8 @@ std::vector<std::wstring> mux_arguments(const SessionFormat& format,
 NativeError run_finished_process(const std::wstring& executable,
                                  const std::vector<std::wstring>& arguments,
                                  StopState& stop,
-                                 const std::function<NativeError()>& progress = {})
+                                 const std::function<NativeError()>& progress = {},
+                                 EncoderProgress mode = EncoderProgress::media)
 {
     EncoderProcess process;
     auto error = process.start(executable, arguments, stop);
@@ -233,7 +294,7 @@ NativeError run_finished_process(const std::wstring& executable,
         return error;
     }
     process.close_stdin();
-    const auto result = process.finish(stop, deadline(), progress);
+    const auto result = process.finish(stop, deadline(), progress, mode);
     if (result.error)
     {
         return result.error;
@@ -311,12 +372,26 @@ public:
     [[nodiscard]] NativeError cleanup();
 
 private:
+    struct VideoPart
+    {
+        std::wstring path;
+        std::uint64_t first = 0;
+        std::uint64_t end = 0;
+        bool kept_video_only = false;
+        bool published = false;
+    };
+
     [[nodiscard]] NativeError
     read_message(PipeChannel& channel, protocol::Header& header, std::vector<std::byte>& payload);
     [[nodiscard]] NativeError handle_message(const protocol::Header& header,
                                              std::span<const std::byte> payload);
     [[nodiscard]] NativeError begin();
     [[nodiscard]] NativeError finish();
+    [[nodiscard]] NativeError start_video();
+    [[nodiscard]] NativeError close_video(bool keep);
+    [[nodiscard]] NativeError mux_part(std::size_t index, const std::function<NativeError()>& progress);
+    [[nodiscard]] NativeError slice_audio(std::uint64_t first, std::uint64_t end, std::wstring& path);
+    void log(const std::string& message) const;
     [[nodiscard]] NativeError send_status(protocol::MessageType type,
                                           std::span<const std::byte> payload,
                                           StopState& stop,
@@ -331,6 +406,10 @@ private:
     OwnedHandle audio_;
     std::wstring video_path_;
     std::wstring audio_path_;
+    std::vector<VideoPart> parts_;
+    std::uint64_t video_start_ = 0;
+    std::size_t active_part_ = 0;
+    std::uint64_t split_limit_ = split_bytes();
     std::uint64_t audio_bytes_ = 0;
     std::uint64_t accepted_frames_ = 0;
     std::uint64_t accepted_samples_ = 0;
@@ -338,7 +417,16 @@ private:
     protocol::Stage stage_ = protocol::Stage::protocol;
     bool video_input_open_ = false;
     bool use_nvenc_ = false;
+    bool split_ = false;
+    bool rotate_video_ = false;
+    Deadline next_size_check_{};
+    Deadline next_log_{};
 };
+
+void Session::log(const std::string& message) const
+{
+    output_.log("session=" + std::to_string(options_.session) + " " + message);
+}
 
 NativeError Session::send_status(protocol::MessageType type,
                                  std::span<const std::byte> payload,
@@ -358,6 +446,15 @@ NativeError Session::send_status(protocol::MessageType type,
 
 NativeError Session::send_progress()
 {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= next_log_)
+    {
+        next_log_ = now + std::chrono::seconds(5);
+        log(std::string("progress stage=") + stage_name(stage_) +
+            " part=" + std::to_string(active_part_) + " frames=" + std::to_string(accepted_frames_) +
+            " audio_samples=" + std::to_string(accepted_samples_) +
+            " current_video_bytes=" + std::to_string(video_input_open_ ? size_of(video_path_) : 0));
+    }
     std::vector<std::byte> payload;
     protocol::append_u64(payload, accepted_frames_);
     protocol::append_u64(payload, accepted_samples_);
@@ -403,6 +500,8 @@ NativeError Session::begin()
     {
         return failure(code, "cannot reserve destination");
     }
+    log("start destination=" + input_.format().destination +
+        " split_target_bytes=" + std::to_string(split_limit_));
     std::wstring preflight_path;
     code = output_.make_temporary(preflight_path);
     if (code != ERROR_SUCCESS)
@@ -438,23 +537,77 @@ NativeError Session::begin()
             return error;
         }
     }
-    code = output_.make_temporary(video_path_);
-    if (code != ERROR_SUCCESS)
-    {
-        return failure(code, "cannot create video file");
-    }
-    error = video_.start(options_.ffmpeg, video_arguments(input_.format(), video_path_, use_nvenc_), stop_);
+    log(use_nvenc_ ? "encoder=NVENC" : "encoder=x264");
+    error = start_video();
     if (error)
     {
         return error;
     }
-    video_input_open_ = true;
     error = send_status(protocol::MessageType::ready, {}, stop_, deadline());
     if (!error)
     {
         stage_ = protocol::Stage::video;
     }
     return error;
+}
+
+NativeError Session::start_video()
+{
+    const DWORD code = output_.make_temporary(video_path_);
+    if (code != ERROR_SUCCESS)
+    {
+        return failure(code, "cannot create video file");
+    }
+    auto error = video_.start(options_.ffmpeg, video_arguments(input_.format(), video_path_, use_nvenc_), stop_);
+    if (error)
+    {
+        return error;
+    }
+    video_input_open_ = true;
+    active_part_ = parts_.size() + 1;
+    video_start_ = accepted_frames_;
+    rotate_video_ = false;
+    next_size_check_ = {};
+    return {};
+}
+
+NativeError Session::close_video(bool keep)
+{
+    video_input_open_ = false;
+    const auto result = video_.finish(stop_, deadline(), [this]() { return send_progress(); });
+    if (result.error)
+    {
+        return result.error;
+    }
+    if (result.exit_code != 0)
+    {
+        return {result.exit_code, result.stderr_tail};
+    }
+    if (!result.frame_count || *result.frame_count != accepted_frames_ - video_start_)
+    {
+        return failure(ERROR_INVALID_DATA, "encoded frame count mismatch");
+    }
+    VideoPart part{video_path_, video_start_, accepted_frames_};
+    const auto bytes = size_of(video_path_);
+    if (keep)
+    {
+        if (stop_.stopped())
+        {
+            return stop_.error();
+        }
+        part.kept_video_only = input_.format().audio_expected;
+        part.path = output_.part_path(parts_.size() + 1, part.kept_video_only);
+        const DWORD code = output_.publish(video_path_, part.path);
+        if (code != ERROR_SUCCESS)
+        {
+            return failure(code, "cannot publish completed video part");
+        }
+        part.published = !part.kept_video_only;
+    }
+    parts_.push_back(std::move(part));
+    log("closed video part=" + std::to_string(parts_.size()) + " bytes=" + std::to_string(bytes) +
+        (keep ? (input_.format().audio_expected ? " saved=video-only" : " saved=final") : ""));
+    return {};
 }
 
 NativeError Session::handle_message(const protocol::Header& header,
@@ -467,18 +620,40 @@ NativeError Session::handle_message(const protocol::Header& header,
         case protocol::MessageType::video_frame:
         {
             stage_ = protocol::Stage::video;
+            if (rotate_video_)
+            {
+                split_ = true;
+                auto result = close_video(true);
+                if (result)
+                {
+                    return result;
+                }
+                result = start_video();
+                if (result)
+                {
+                    return result;
+                }
+            }
             auto error = video_.write(payload.subspan(8), stop_, deadline());
             if (!error)
             {
                 ++accepted_frames_;
+                const auto now = std::chrono::steady_clock::now();
+                if (split_limit_ && now >= next_size_check_)
+                {
+                    next_size_check_ = now + std::chrono::milliseconds(100);
+                    const auto& format = input_.format();
+                    const auto audio_estimate = format.audio_expected
+                        ? sample_at(accepted_frames_ - video_start_, format, 64000, split_limit_)
+                        : 0;
+                    rotate_video_ = size_of(video_path_) >= split_limit_ - audio_estimate;
+                }
             }
             return error;
         }
         case protocol::MessageType::end_video:
             stage_ = protocol::Stage::video;
-            video_.close_stdin();
-            video_input_open_ = false;
-            return {};
+            return close_video(split_);
         case protocol::MessageType::audio_format:
         {
             stage_ = protocol::Stage::audio;
@@ -524,38 +699,150 @@ NativeError Session::handle_message(const protocol::Header& header,
 
 NativeError Session::finish()
 {
-    stage_ = protocol::Stage::video;
+    if (parts_.empty() || parts_.back().end != accepted_frames_)
+    {
+        return failure(ERROR_INVALID_DATA, "missing completed video parts");
+    }
     const auto progress = [this]()
     {
         return send_progress();
     };
-    const auto video_result = video_.finish(stop_, deadline(), progress);
-    if (video_result.error)
+    for (std::size_t index = 0; index < parts_.size(); ++index)
     {
-        return video_result.error;
+        if (!parts_[index].published)
+        {
+            const auto error = mux_part(index, progress);
+            if (error)
+            {
+                return error;
+            }
+        }
     }
-    if (video_result.exit_code != 0)
+    if (split_ && !input_.format().audio_expected)
     {
-        return {video_result.exit_code, video_result.stderr_tail};
+        return stop_.commit_if_running([]() { return NativeError{}; });
     }
-    if (!video_result.frame_count || *video_result.frame_count != accepted_frames_)
+    return {};
+}
+
+NativeError Session::slice_audio(std::uint64_t first, std::uint64_t end, std::wstring& path)
+{
+    const auto& format = input_.format();
+    const auto alignment = format.block_alignment;
+    const DWORD code = output_.make_temporary(path);
+    if (code != ERROR_SUCCESS)
     {
-        return failure(ERROR_INVALID_DATA, "encoded frame count mismatch");
+        return failure(code, "cannot create part audio");
+    }
+    OwnedHandle source(CreateFileW(audio_path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                  OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (source.get() == INVALID_HANDLE_VALUE)
+    {
+        return failure(GetLastError(), "cannot read audio spool");
+    }
+    OwnedHandle target(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                                  FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_OVERLAPPED, nullptr));
+    if (target.get() == INVALID_HANDLE_VALUE)
+    {
+        return failure(GetLastError(), "cannot open part audio");
+    }
+    LARGE_INTEGER start{};
+    start.QuadPart = static_cast<LONGLONG>((first - format.audio_offset) * alignment);
+    if (!SetFilePointerEx(source.get(), start, nullptr, FILE_BEGIN))
+    {
+        return failure(GetLastError(), "cannot seek in audio spool");
+    }
+    const std::uint64_t length = (end - first) * alignment;
+    std::vector<std::byte> buffer(1024 * 1024);
+    auto next_update = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    for (std::uint64_t offset = 0; offset < length;)
+    {
+        if (stop_.stopped())
+        {
+            return stop_.error();
+        }
+        const auto count = static_cast<DWORD>((std::min)(length - offset,
+                                                        static_cast<std::uint64_t>(buffer.size())));
+        DWORD read = 0;
+        if (!ReadFile(source.get(), buffer.data(), count, &read, nullptr))
+        {
+            return failure(GetLastError(), "cannot read part audio");
+        }
+        if (read == 0)
+        {
+            return failure(ERROR_HANDLE_EOF, "audio spool ended before part boundary");
+        }
+        auto error = file_write_all(target.get(), std::span(buffer.data(), read), offset, stop_, deadline());
+        if (error)
+        {
+            return error;
+        }
+        offset += read;
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next_update)
+        {
+            next_update = now + std::chrono::seconds(1);
+            error = send_progress();
+            if (error)
+            {
+                return error;
+            }
+        }
+    }
+    return {};
+}
+
+NativeError Session::mux_part(std::size_t index, const std::function<NativeError()>& progress)
+{
+    auto& part = parts_[index];
+    active_part_ = index + 1;
+    auto format = input_.format();
+    const bool last = index + 1 == parts_.size();
+    std::wstring part_audio = audio_path_;
+    const bool sliced = split_ && format.audio_expected;
+    if (sliced)
+    {
+        stage_ = protocol::Stage::audio;
+        const auto available_end = format.audio_offset + accepted_samples_;
+        const auto from = sample_at(part.first, format, format.sample_rate, available_end);
+        const auto to = last ? available_end : sample_at(part.end, format, format.sample_rate, available_end);
+        const auto first = (std::max)(from, format.audio_offset);
+        format.audio_expected = to > first;
+        if (format.audio_expected)
+        {
+            const auto error = slice_audio(first, to, part_audio);
+            if (error)
+            {
+                return error;
+            }
+            format.audio_offset = first - from;
+        }
     }
     stage_ = protocol::Stage::mux;
+    log("muxing part=" + std::to_string(index + 1) + "/" + std::to_string(parts_.size()));
+    auto error = send_progress();
+    if (error)
+    {
+        return error;
+    }
     std::wstring candidate;
     DWORD code = output_.make_temporary(candidate);
     if (code != ERROR_SUCCESS)
     {
         return failure(code, "cannot create final candidate");
     }
-    auto error =
+    error =
         run_finished_process(options_.ffmpeg,
-                             mux_arguments(input_.format(), video_path_, audio_path_, candidate),
+                             mux_arguments(format, part.path, part_audio, candidate),
                              stop_,
-                             progress);
+                             progress,
+                             EncoderProgress::media_or_file_reads);
     if (error)
     {
+        if (error.code == ERROR_TIMEOUT)
+        {
+            return failure(ERROR_TIMEOUT, "MP4 finalization timed out; check the destination drive");
+        }
         return error;
     }
     stage_ = protocol::Stage::publish;
@@ -564,16 +851,33 @@ NativeError Session::finish()
     {
         return error;
     }
-    return stop_.commit_if_running(
-        [this, &candidate]()
+    const auto publish = [&]()
         {
-            const DWORD publish_code = output_.publish(candidate);
+            const DWORD publish_code = output_.publish(candidate, output_.part_path(index + 1, false));
             if (publish_code != ERROR_SUCCESS)
             {
                 return failure(publish_code, "cannot publish destination");
             }
             return NativeError{};
-        });
+        };
+    if (stop_.stopped())
+    {
+        return stop_.error();
+    }
+    error = last ? stop_.commit_if_running(publish) : publish();
+    if (!error)
+    {
+        log("published part=" + std::to_string(index + 1));
+        if (part.kept_video_only && !DeleteFileW(part.path.c_str()))
+        {
+            log("could not remove superseded video-only part=" + std::to_string(index + 1));
+        }
+        if (sliced && format.audio_expected)
+        {
+            static_cast<void>(DeleteFileW(part_audio.c_str()));
+        }
+    }
+    return error;
 }
 
 NativeError Session::run(PipeChannel& data)
@@ -643,6 +947,9 @@ NativeError Session::send_result(const NativeError& error, bool cancelled, StopO
     {
         stage = protocol::Stage::video;
     }
+    log(std::string("result=") + (error ? (cancelled ? "cancelled" : "failed") : "success") +
+        " stage=" + stage_name(stage) + " part=" + std::to_string(active_part_) +
+        " code=" + std::to_string(error.code) + (error.message.empty() ? "" : " " + error.message));
     protocol::append_u32(payload, static_cast<std::uint32_t>(outcome));
     protocol::append_u32(payload, static_cast<std::uint32_t>(stage));
     protocol::append_u32(payload, error.code);

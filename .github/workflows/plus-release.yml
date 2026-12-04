@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version, for example 1.1.0 (must match CMakeLists.txt)'
+        description: 'Release version, for example 1.2.0 (must match CMakeLists.txt)'
         required: true
-        default: '1.1.0'
+        default: '1.2.0'
+      changelog:
+        description: 'Short changelog for the TMLoader feed'
+        required: true
+        default: 'Large exports split into playable MP4 parts, with recovery files and an export progress log.'
 
 permissions:
   contents: write
@@ -45,8 +49,10 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           REPO: ${{ github.repository }}
+          CHANGELOG: ${{ inputs.changelog }}
         run: |
           python ./scripts/plus_release.py --version $env:VERSION --repo $env:REPO `
+            --changelog $env:CHANGELOG `
             --dll build/x86/Cinemania.dll --worker build/x64/CinemaniaWorker.exe `
             --ffmpeg ffmpeg.exe --ffmpeg-license ffmpeg-LICENSE.txt `
             --output-dir out --feed modloader/index.json
@@ -60,8 +66,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
+          CHANGELOG: ${{ inputs.changelog }}
         run: |
-          $notes = "Cinemania Plus $env:VERSION. Based on Cinemania by mediocre-q (https://github.com/mediocre-q/Cinemania). Adds NVIDIA GPU (NVENC) encoding with automatic CPU fallback. Bundled FFmpeg is the unmodified GPL build from https://github.com/BtbN/FFmpeg-Builds; exact version and hash are in BUILD-INFO.txt."
+          $notes = "$env:CHANGELOG`n`nBased on Cinemania by mediocre-q. Bundled FFmpeg is the unmodified GPL build from https://github.com/BtbN/FFmpeg-Builds; exact version and hash are in BUILD-INFO.txt."
           gh release create "v$env:VERSION" --title "Cinemania Plus $env:VERSION" --notes $notes "out/Cinemania-Plus-$env:VERSION.zip" out/BUILD-INFO.txt
           if ($LASTEXITCODE -ne 0) { throw 'release creation failed' }
 
