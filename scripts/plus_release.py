@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Package a Cinemania Plus release ZIP and add it to the TMLoader feed.
 
+With --no-feed (test builds) the ZIP is created but the feed is left untouched, and the version may
+have a suffix such as 1.2.1-ce-007 (the numeric part must still match CMakeLists.txt).
+Always increment if you make a cutting edge build!
+
 Used by .github/workflows/plus-release.yml. The upstream package.py and
 release.py are for the original Cinemania and are not used here.
 """
@@ -88,15 +92,21 @@ def main():
     parser.add_argument("--ffmpeg-license", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--feed", type=Path, required=True)
+    parser.add_argument("--no-feed", action="store_true",
+                        help="Test build: do not add this version to the TMLoader feed")
     args = parser.parse_args()
     try:
-        if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", args.version):
-            raise ValueError("version must look like 1.1.0")
+        numeric = r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}"
+        suffix = r"(?:-[A-Za-z0-9.-]+)?" if args.no_feed else ""
+        if not re.fullmatch(numeric + suffix, args.version):
+            raise ValueError("version must look like 1.1.0"
+                             + (" (or 1.1.0-ce-001 for a test build)" if args.no_feed else ""))
+        base_version = args.version.split("-", 1)[0]
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repo):
             raise ValueError("repo must look like owner/name")
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         match = re.search(r"project\(Cinemania VERSION (\d+\.\d+\.\d+) LANGUAGES CXX\)", cmake)
-        if not match or args.version != match[1]:
+        if not match or base_version != match[1]:
             raise ValueError("release version does not match CMakeLists.txt")
         entries = {
             "Cinemania.dll": read_checked(args.dll, 0x14C, 1000),          # 32-bit: the game is 32-bit
@@ -111,7 +121,8 @@ def main():
         archive = args.output_dir / f"Cinemania-Plus-{args.version}.zip"
         build_zip(archive, entries)
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        update_feed(args.feed, args.repo, args.version, digest, args.changelog)
+        if not args.no_feed:
+            update_feed(args.feed, args.repo, args.version, digest, args.changelog)
         print(f"{archive}\nSHA-256: {digest}")
     except (OSError, ValueError, KeyError, json.JSONDecodeError, FileExistsError) as error:
         print(f"Packaging failed: {error}", file=sys.stderr)
