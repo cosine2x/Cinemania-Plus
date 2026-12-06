@@ -32,6 +32,18 @@
                     "download_link": "https://github.com/cosine2x/Cinemania-Plus/releases/download/v1.2.0/Cinemania-Plus-1.2.0.zip",
                     "hash_sha256": "09aaa36230c0abb622e5c6b113b862ec01e1aab1163eabbac4c1d84f1619ea6c",
                     "changelog": "Large exports split into playable MP4 parts, with recovery files and an export progress log."
+                },
+                "1.2.1": {
+                    "executable": "Cinemania.dll",
+                    "dependencies": [
+                        {
+                            "id": "TmForever",
+                            "version": "2.12.0"
+                        }
+                    ],
+                    "download_link": "https://github.com/cosine2x/Cinemania-Plus/releases/download/v1.2.1/Cinemania-Plus-1.2.1.zip",
+                    "hash_sha256": "efba296d5fc11e2462ed6459587422b737c6dcd3a76237c2c6868cd85e51e0cc",
+                    "changelog": "Adds a configurable HD Replay outro length (%LOCALAPPDATA%/Cinemania/settings.ini)."
                 }
             }
         }
