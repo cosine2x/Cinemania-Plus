@@ -43,11 +43,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'cinemania-plus-release' }
-          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest' -Headers $headers
-          Write-Host 'Files available in the BtbN release:'
-          $release.assets | ForEach-Object { Write-Host "  $($_.name)" }
-          $asset = $release.assets | Where-Object { $_.name -match '^ffmpeg-n9\.\d+-latest-win64-gpl-9\.\d+\.zip$' } | Select-Object -First 1
-          if (-not $asset) { throw 'No ffmpeg 9.x win64-gpl build found in the BtbN release (see the list above)' }
+          $pattern = '^ffmpeg-n9\.\d+.*-win64-gpl-9\.\d+\.zip$'
+          $asset = $null
+          for ($attempt = 1; $attempt -le 6 -and -not $asset; $attempt++) {
+            try {
+              # BtbN re-creates its 'latest' release during builds, so search the newest releases instead.
+              $releases = Invoke-RestMethod -Uri 'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases?per_page=15' -Headers $headers
+              foreach ($release in $releases) {
+                $asset = $release.assets | Where-Object { $_.name -match $pattern } | Select-Object -First 1
+                if ($asset) { Write-Host "Using BtbN release '$($release.tag_name)'"; break }
+              }
+              if (-not $asset) {
+                Write-Host "Attempt ${attempt}: no ffmpeg 9.x win64-gpl build in the 15 newest BtbN releases"
+                $releases | Select-Object -First 3 | ForEach-Object { Write-Host "  $($_.tag_name): $(($_.assets | ForEach-Object { $_.name }) -join ', ')" }
+              }
+            } catch {
+              Write-Host "Attempt ${attempt} failed: $($_.Exception.Message)"
+            }
+            if (-not $asset -and $attempt -lt 6) { Start-Sleep -Seconds 60 }
+          }
+          if (-not $asset) { throw 'Could not find an ffmpeg 9.x win64-gpl build from BtbN (see the log above)' }
           Write-Host "Downloading $($asset.name)"
           Invoke-WebRequest -Uri $asset.browser_download_url -OutFile ffmpeg.zip -MaximumRetryCount 4 -RetryIntervalSec 15
           Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg-extract
